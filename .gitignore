@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.egg-info/
+build/
+dist/
+
+GOOGLE_SA_JSON
+.env
+.env.*
+*.json
+!/iosloc.config.json
