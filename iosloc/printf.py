@@ -11,6 +11,10 @@ _TOKEN = re.compile(
 _ICU = re.compile(r"\{\s*(?:[^\W\d]\w*|[0-9]+)\s*(?:\}|,)")
 
 
+class ArgumentMismatch(ValueError):
+    """Both strings use valid printf syntax but require different arguments."""
+
+
 def signature(text: str) -> dict[int, str]:
     """Return the printf conversion type for each one-based argument position."""
     if _ICU.search(text):
@@ -45,7 +49,7 @@ def validate_translation(source: str, translation: str) -> None:
     expected = signature(source)
     actual = signature(translation)
     if expected != actual:
-        raise ValueError(f"printf argument mismatch: expected {expected}, got {actual}")
+        raise ArgumentMismatch(f"printf argument mismatch: expected {expected}, got {actual}")
 
 
 def convert_android_placeholders(text: str) -> str:
