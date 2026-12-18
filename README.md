@@ -53,6 +53,7 @@ iosloc validate --local-only
 iosloc validate --base-source /tmp/base-en.strings
 iosloc validate --strict
 iosloc push
+iosloc push --base 1a2b3c4
 iosloc seed
 iosloc seed --skip-fallback
 iosloc pull
@@ -63,10 +64,23 @@ iosloc pull
   and incompatible printf arguments are errors. Blank or missing
   translations are warnings, raised to errors by `--strict`.
   `--local-only` runs without credentials.
-- **Push** publishes the English key set and source text. It adds blank
-  target rows for new keys, drops removed keys, and preserves existing
-  translations. Preserved values that need attention appear in
-  `contract_mismatch` in the JSON report.
+- **Push** publishes the English key set and source text, drops removed
+  keys, and sends developer translations from the local target files:
+  - a key that has no row in the target tab yet takes the local value, even
+    when it equals English (brand names, formats, URLs);
+  - an existing blank cell takes the local value unless it equals English,
+    because that is the fallback copy `pull` writes for blank cells;
+  - with `--base SHA` (the commit before the merge), a local value changed
+    since that commit replaces the Sheet value only if the Sheet still has
+    the base value. If the Sheet changed too, the Sheet wins and the key is
+    listed in `sheet_kept_conflicts`;
+  - every other cell keeps its Sheet value, so translator edits survive
+    unrelated merges.
+  A local value with incompatible printf arguments stops
+  the push before anything is written. Keys sent from local files appear in
+  `from_local`; preserved Sheet values that need attention appear in
+  `contract_mismatch`. Without a usable base, only missing or blank cells
+  take local values and the report says so.
 - **Seed** is the migration command. It creates the configured tabs if needed
   and replaces their values with the local files. Missing target files or
   keys become blank cells. `--skip-fallback` also blanks target values that
@@ -76,6 +90,8 @@ iosloc pull
   Every target tab must have at least one nonblank translation for a current
   source key before any files are written. Seed the translations before the
   first pull.
+  A file whose keys and values already match the Sheet is left untouched,
+  so order or spacing differences alone never produce a pull request.
   Existing nonblank values retain their spaces and line breaks. The English
   file stays in place as the source of truth.
 

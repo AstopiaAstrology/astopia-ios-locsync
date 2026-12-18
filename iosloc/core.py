@@ -2,6 +2,9 @@
 
 import json
 from pathlib import Path
+import re
+import subprocess
+import tempfile
 
 from googleapiclient.errors import HttpError
 
@@ -52,6 +55,29 @@ def _sheet_messages(client: SheetClient, tab: str) -> dict[str, str]:
     return messages
 
 
+def _base_messages(path: Path, base_ref: str) -> dict[str, str] | None:
+    if not re.fullmatch(r"[0-9a-f]{7,40}", base_ref) or not base_ref.strip("0"):
+        return None
+    if not path.parent.is_dir():
+        return {}
+    result = subprocess.run(
+        ["git", "-C", str(path.parent), "cat-file", "-e", f"{base_ref}^{{commit}}"],
+        capture_output=True,
+    )
+    if result.returncode:
+        return None
+    result = subprocess.run(
+        ["git", "-C", str(path.parent), "show", f"{base_ref}:./{path.name}"],
+        capture_output=True,
+    )
+    if result.returncode:
+        return {}
+    with tempfile.TemporaryDirectory() as directory:
+        base_file = Path(directory) / path.name
+        base_file.write_bytes(result.stdout)
+        return load(base_file, allow_duplicate_keys=True).messages
+
+
 def _source_errors(messages: dict[str, str]) -> dict[str, str]:
     errors = {}
     for key, value in messages.items():
@@ -62,11 +88,37 @@ def _source_errors(messages: dict[str, str]) -> dict[str, str]:
     return errors
 
 
-def sync(config: dict, operation: str, skip_fallback: bool = False, client=None) -> dict:
+def _push_value(
+    key: str, source_value: str, sheet: dict[str, str], local: dict[str, str],
+    base: dict[str, str] | None, conflicts: list[str],
+) -> tuple[str, bool]:
+    sheet_value = sheet.get(key, "")
+    local_value = local.get(key, "")
+    if not local_value.strip():
+        return sheet_value, False
+    if key not in sheet:
+        return local_value, True
+    if not sheet_value.strip():
+        if local_value == source_value:
+            return sheet_value, False
+        return local_value, True
+    if base is None or local_value == base.get(key) or local_value == sheet_value:
+        return sheet_value, False
+    if sheet_value == base.get(key):
+        return local_value, True
+    conflicts.append(key)
+    return sheet_value, False
+
+
+def sync(
+    config: dict, operation: str, skip_fallback: bool = False, client=None, base_ref: str | None = None,
+) -> dict:
     if operation not in {"push", "seed", "pull"}:
         raise ValueError(f"unknown sync operation {operation!r}")
     if skip_fallback and operation != "seed":
         raise ValueError("--skip-fallback requires seed")
+    if base_ref is not None and operation != "push":
+        raise ValueError("--base requires push")
 
     source_locale = config["source_locale"]
     source_document = load(_strings_path(config, source_locale))
@@ -79,6 +131,7 @@ def sync(config: dict, operation: str, skip_fallback: bool = False, client=None)
 
     prefix = config["tab_prefix"]
     tables, outputs, summary = {}, {}, {}
+    base_available = None
     for locale in config["locales"]:
         tab = prefix + locale
         if operation == "seed":
@@ -92,10 +145,23 @@ def sync(config: dict, operation: str, skip_fallback: bool = False, client=None)
             except ValueError as exc:
                 raise ValueError(f"{locale} Sheet: {exc}") from exc
 
+        local, base, from_local, conflicts = {}, None, set(), []
+        if operation == "push" and locale != source_locale:
+            path = _strings_path(config, locale)
+            local = load(path).messages if path.exists() else {}
+            if base_ref is not None:
+                base = _base_messages(path, base_ref)
+                base_available = base is not None if base_available is None else base_available and base is not None
+
         values = {}
         mismatched = []
         for key, source_value in source.items():
-            value = source_value if locale == source_locale else existing.get(key, "")
+            if operation == "push" and locale != source_locale:
+                value, changed = _push_value(key, source_value, existing, local, base, conflicts)
+                if changed:
+                    from_local.add(key)
+            else:
+                value = source_value if locale == source_locale else existing.get(key, "")
             if skip_fallback and locale != source_locale and value == source_value:
                 value = ""
             if operation == "pull" and locale != source_locale:
@@ -104,6 +170,8 @@ def sync(config: dict, operation: str, skip_fallback: bool = False, client=None)
                 try:
                     validate_translation(source_value, value)
                 except ValueError as exc:
+                    if key in from_local:
+                        raise ValueError(f"{locale} local {key}: {exc}") from exc
                     if operation != "push":
                         dataset = "local" if operation == "seed" else "Sheet"
                         raise ValueError(f"{locale} {dataset} {key}: {exc}") from exc
@@ -114,6 +182,10 @@ def sync(config: dict, operation: str, skip_fallback: bool = False, client=None)
         summary[locale] = {"total": len(source), "missing": missing}
         if mismatched:
             summary[locale]["contract_mismatch"] = sorted(mismatched)
+        if from_local:
+            summary[locale]["from_local"] = sorted(from_local)
+        if conflicts:
+            summary[locale]["sheet_kept_conflicts"] = sorted(conflicts)
         if operation == "pull":
             if locale != source_locale:
                 if missing == len(source):
@@ -124,10 +196,17 @@ def sync(config: dict, operation: str, skip_fallback: bool = False, client=None)
 
     if operation == "pull":
         for locale, messages in outputs.items():
-            write(_strings_path(config, locale), messages, header=source_document.header)
+            path = _strings_path(config, locale)
+            if path.exists() and load(path, allow_duplicate_keys=True).messages == messages:
+                summary[locale]["file_unchanged"] = True
+                continue
+            write(path, messages, header=source_document.header)
     else:
         client.replace_many(tables)
-    return {"op": operation, "summary": summary}
+    report = {"op": operation, "summary": summary}
+    if base_ref is not None:
+        report["base"] = "used" if base_available else "unavailable: only new or blank Sheet cells took local values"
+    return report
 
 
 def validate(

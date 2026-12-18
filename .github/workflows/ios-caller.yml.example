@@ -9,7 +9,7 @@ on:
   push:
     branches: [develop]
     paths:
-      - AstopiaApp/Localizable/en.lproj/Localizable.strings
+      - 'AstopiaApp/Localizable/**/Localizable.strings'
       - iosloc.config.json
   schedule:
     - cron: '30 5 * * *'
@@ -29,7 +29,7 @@ jobs:
     uses: AstopiaAstrology/astopia-ios-locsync/.github/workflows/iosloc.yml@main
     with:
       operation: ${{ github.event_name == 'push' && 'push' || github.event_name == 'schedule' && 'pull' || github.event_name == 'workflow_dispatch' && inputs.operation || 'validate' }}
-      base_ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
+      base_ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'push' && github.event.before || '' }}
       target_branch: develop
       tool_ref: main
     secrets:

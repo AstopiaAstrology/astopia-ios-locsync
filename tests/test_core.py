@@ -2,6 +2,7 @@ from contextlib import redirect_stdout
 from io import StringIO
 import json
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -110,6 +111,127 @@ class CoreTests(unittest.TestCase):
         )
         self.assertEqual(report["summary"]["tr"]["contract_mismatch"], ["z_greeting"])
         self.assertEqual(self.sheet.tables["Sheet1"], [Row("unrelated", "Keep me")])
+
+    def git(self, *args):
+        return subprocess.run(
+            ["git", "-C", str(self.root), *args], check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+    def commit_all(self):
+        self.git("add", "-A")
+        self.git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "Update")
+        return self.git("rev-parse", "HEAD")
+
+    def tr_sheet(self):
+        return {row.key: row.value for row in self.sheet.tables["ios_tr"]}
+
+    def test_push_sends_new_key_translations_including_values_equal_to_english(self):
+        write(self.path("tr"), {"z_greeting": "Merhaba %@", "a_brand": "Astopia", "retired": "Eski mesaj"})
+        sync(self.config, "seed", client=self.sheet)
+        source = self.source | {"paywall": "Go Premium", "brand_copy": "Astopia Plus"}
+        write(self.path("en"), source)
+        write(self.path("tr"), self.load_tr() | {"paywall": "Premium'a Geç", "brand_copy": "Astopia Plus"})
+
+        report = sync(self.config, "push", client=self.sheet)
+
+        self.assertEqual(self.tr_sheet()["paywall"], "Premium'a Geç")
+        self.assertEqual(self.tr_sheet()["brand_copy"], "Astopia Plus")
+        self.assertEqual(report["summary"]["tr"]["from_local"], ["brand_copy", "paywall"])
+
+    def test_push_does_not_fill_a_blank_sheet_cell_with_an_english_fallback_copy(self):
+        write(self.path("tr"), {"z_greeting": "Merhaba %@", "a_brand": "Astopya", "retired": "Eski mesaj"})
+        sync(self.config, "seed", client=self.sheet)
+        self.sheet.tables["ios_tr"] = [Row("a_brand", ""), Row("retired", ""), Row("z_greeting", "Merhaba %@")]
+        write(self.path("tr"), {"z_greeting": "Merhaba %@", "a_brand": "Astopia", "retired": "Yeni mesaj"})
+
+        report = sync(self.config, "push", client=self.sheet)
+
+        self.assertEqual(self.tr_sheet()["a_brand"], "")
+        self.assertEqual(self.tr_sheet()["retired"], "Yeni mesaj")
+        self.assertEqual(report["summary"]["tr"]["from_local"], ["retired"])
+
+    def load_tr(self):
+        return load(self.path("tr")).messages
+
+    def test_push_with_base_sends_changed_value_and_keeps_unrelated_sheet_edits(self):
+        self.git("init", "-q")
+        write(self.path("tr"), {"z_greeting": "Merhaba %@", "a_brand": "Astopya", "retired": "Eski mesaj"})
+        sync(self.config, "seed", client=self.sheet)
+        base = self.commit_all()
+        self.sheet.tables["ios_tr"] = [
+            Row("a_brand", "Astopya"), Row("retired", "Business edit"), Row("z_greeting", "Merhaba %@"),
+        ]
+        write(self.path("tr"), self.load_tr() | {"z_greeting": "Selam %@"})
+        self.commit_all()
+
+        report = sync(self.config, "push", client=self.sheet, base_ref=base)
+
+        self.assertEqual(self.tr_sheet()["z_greeting"], "Selam %@")
+        self.assertEqual(self.tr_sheet()["retired"], "Business edit")
+        self.assertEqual(report["base"], "used")
+
+    def test_push_keeps_sheet_when_both_sides_changed_and_reports_conflict(self):
+        self.git("init", "-q")
+        write(self.path("tr"), {"z_greeting": "Merhaba %@", "a_brand": "Astopya", "retired": "Eski mesaj"})
+        sync(self.config, "seed", client=self.sheet)
+        base = self.commit_all()
+        self.sheet.tables["ios_tr"] = [
+            Row("a_brand", "Astopya"), Row("retired", "Eski mesaj"), Row("z_greeting", "Business %@"),
+        ]
+        write(self.path("tr"), self.load_tr() | {"z_greeting": "Developer %@"})
+        self.commit_all()
+
+        report = sync(self.config, "push", client=self.sheet, base_ref=base)
+
+        self.assertEqual(self.tr_sheet()["z_greeting"], "Business %@")
+        self.assertEqual(report["summary"]["tr"]["sheet_kept_conflicts"], ["z_greeting"])
+
+    def test_push_without_usable_base_only_fills_new_or_blank_cells(self):
+        self.git("init", "-q")
+        write(self.path("tr"), {"z_greeting": "Merhaba %@", "a_brand": "Astopya", "retired": "Eski mesaj"})
+        sync(self.config, "seed", client=self.sheet)
+        self.commit_all()
+        self.sheet.tables["ios_tr"] = [Row("a_brand", "Astopya"), Row("retired", ""), Row("z_greeting", "Merhaba %@")]
+        write(self.path("tr"), self.load_tr() | {"z_greeting": "Selam %@"})
+
+        for base in (None, "0" * 40, "f" * 40):
+            with self.subTest(base=base):
+                report = sync(self.config, "push", client=self.sheet, base_ref=base)
+                self.assertEqual(self.tr_sheet()["z_greeting"], "Merhaba %@")
+                self.assertEqual(self.tr_sheet()["retired"], "Eski mesaj")
+                if base is not None:
+                    self.assertTrue(report["base"].startswith("unavailable"))
+
+    def test_push_rejects_invalid_local_translation_before_writing(self):
+        sync(self.config, "seed", client=self.sheet)
+        write(self.path("en"), self.source | {"count": "%d items"})
+        write(self.path("fr"), self.source | {"count": "%s articles"})
+        writes = self.sheet.writes
+
+        with self.assertRaisesRegex(ValueError, "fr local count"):
+            sync(self.config, "push", client=self.sheet)
+        self.assertEqual(self.sheet.writes, writes)
+
+    def test_pull_leaves_files_with_same_values_untouched_and_rewrites_changed_ones(self):
+        write(self.path("tr"), {"z_greeting": "Merhaba %@", "a_brand": "Astopya", "retired": "Eski mesaj"})
+        write(self.path("es"), {"z_greeting": "Hola %@", "a_brand": "Astopia", "retired": "Viejo"})
+        sync(self.config, "seed", client=self.sheet)
+        self.path("tr").write_text(
+            '"retired" =  "Eski mesaj";\n"a_brand" = "Astopya";\n"z_greeting" = "Merhaba %@";\n', encoding="utf-8",
+        )
+        tr_before = self.path("tr").read_bytes()
+        self.sheet.tables["ios_es"] = [Row("a_brand", "Astopia"), Row("retired", "Antiguo"), Row("z_greeting", "Hola %@")]
+
+        report = sync(self.config, "pull", client=self.sheet)
+
+        self.assertEqual(self.path("tr").read_bytes(), tr_before)
+        self.assertTrue(report["summary"]["tr"]["file_unchanged"])
+        self.assertEqual(load(self.path("es")).messages["retired"], "Antiguo")
+        self.assertNotIn("file_unchanged", report["summary"]["es"])
+
+    def test_base_is_only_accepted_for_push(self):
+        with self.assertRaisesRegex(ValueError, "--base requires push"):
+            sync(self.config, "pull", client=self.sheet, base_ref="abc1234")
 
     def test_pull_uses_english_order_header_and_fallback_and_converts_android(self):
         write(self.path("en"), self.source, header="/* Source header */")
