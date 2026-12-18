@@ -1,0 +1,138 @@
+name: iOS localization
+on:
+  workflow_call:
+    inputs:
+      operation:
+        type: string
+        default: validate
+      config_path:
+        type: string
+        default: iosloc.config.json
+      strings_dir:
+        type: string
+        default: AstopiaApp/Localizable
+      base_ref:
+        type: string
+        default: ''
+      tool_ref:
+        type: string
+        default: main
+      target_branch:
+        type: string
+        default: develop
+    secrets:
+      GOOGLE_SA_JSON:
+        required: false
+
+permissions:
+  contents: read
+concurrency:
+  group: iosloc-sheet-${{ github.repository }}
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.operation == 'validate' && github.event_name == 'pull_request' && github.sha || inputs.target_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install tool
+        env:
+          TOOL_REF: ${{ inputs.tool_ref }}
+        run: python -m pip install "git+https://github.com/AstopiaAstrology/astopia-ios-locsync.git@$TOOL_REF"
+      - name: Validate inputs
+        env:
+          OP: ${{ inputs.operation }}
+          CONFIG: ${{ inputs.config_path }}
+          STRINGS_DIR: ${{ inputs.strings_dir }}
+        run: |
+          case "$OP" in
+            validate|push|seed|pull) ;;
+            *) echo "Unsupported localization operation." >&2; exit 1 ;;
+          esac
+          test "$STRINGS_DIR" = AstopiaApp/Localizable
+          python - "$CONFIG" "$STRINGS_DIR" <<'PY'
+          from pathlib import Path
+          import sys
+          from iosloc.core import load_config
+
+          if Path(load_config(sys.argv[1])["strings_dir"]) != Path.cwd() / sys.argv[2]:
+              raise SystemExit("The config strings_dir must resolve to AstopiaApp/Localizable.")
+          PY
+      - name: Validate local strings
+        if: inputs.operation == 'validate'
+        env:
+          CONFIG: ${{ inputs.config_path }}
+        run: iosloc validate --local-only --config "$CONFIG"
+      - name: Validate Sheet
+        if: inputs.operation == 'validate'
+        env:
+          GOOGLE_SA_JSON: ${{ secrets.GOOGLE_SA_JSON }}
+          BASE_REF: ${{ inputs.base_ref }}
+          CONFIG: ${{ inputs.config_path }}
+          STRINGS_DIR: ${{ inputs.strings_dir }}
+        run: |
+          if [ -z "$GOOGLE_SA_JSON" ]; then
+            echo "Sheet validation unavailable because the secret is missing."
+            exit 0
+          fi
+          if [ -n "$BASE_REF" ]; then
+            iosloc_base="$RUNNER_TEMP/iosloc-base.strings"
+            git show --end-of-options "$BASE_REF:$STRINGS_DIR/en.lproj/Localizable.strings" > "$iosloc_base"
+            iosloc validate --config "$CONFIG" --base-source "$iosloc_base"
+          else
+            iosloc validate --config "$CONFIG"
+          fi
+      - name: Write Sheet
+        if: inputs.operation == 'push' || inputs.operation == 'seed'
+        env:
+          GOOGLE_SA_JSON: ${{ secrets.GOOGLE_SA_JSON }}
+          OP: ${{ inputs.operation }}
+          CONFIG: ${{ inputs.config_path }}
+        run: iosloc "$OP" --config "$CONFIG"
+      - name: Validate, pull, validate
+        if: inputs.operation == 'pull'
+        env:
+          GOOGLE_SA_JSON: ${{ secrets.GOOGLE_SA_JSON }}
+          CONFIG: ${{ inputs.config_path }}
+        run: |
+          iosloc validate --config "$CONFIG"
+          iosloc pull --config "$CONFIG"
+          iosloc validate --config "$CONFIG"
+      - name: Create translation PR
+        if: inputs.operation == 'pull'
+        uses: peter-evans/create-pull-request@v7
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          base: ${{ inputs.target_branch }}
+          branch: chore/iosloc-translations
+          delete-branch: true
+          add-paths: |
+            AstopiaApp/Localizable/en.lproj/Localizable.strings
+            AstopiaApp/Localizable/tr.lproj/Localizable.strings
+            AstopiaApp/Localizable/es.lproj/Localizable.strings
+            AstopiaApp/Localizable/fr.lproj/Localizable.strings
+            AstopiaApp/Localizable/pt-BR.lproj/Localizable.strings
+          commit-message: 'AST-6449: Sync iOS translations from Google Sheets'
+          title: 'AST-6449: Sync iOS translations from Google Sheets'
+          body: |
+            Refs AST-6449
+
+            **Ne değişti**
+            - Google Sheet’teki güncel çeviriler uygulamaya aktarıldı.
+
+            **Test**
+            - Aktarım öncesi ve sonrası iosloc validate geçti.

@@ -1,0 +1,33 @@
+# Copy to .github/workflows/localization.yml in AstopiaAppIos.
+name: Localization
+on:
+  pull_request:
+    branches: [develop, main]
+  push:
+    branches: [develop]
+    paths:
+      - AstopiaApp/Localizable/en.lproj/Localizable.strings
+      - iosloc.config.json
+  schedule:
+    - cron: '30 5 * * *'
+  workflow_dispatch:
+    inputs:
+      operation:
+        type: choice
+        options: [validate, push, pull, seed]
+        default: validate
+
+jobs:
+  localization:
+    permissions:
+      contents: write
+      pull-requests: write
+    # Pin the reusable workflow and tool_ref to the reviewed tool commit in the app repository.
+    uses: AstopiaAstrology/astopia-ios-locsync/.github/workflows/iosloc.yml@main
+    with:
+      operation: ${{ github.event_name == 'push' && 'push' || github.event_name == 'schedule' && 'pull' || github.event_name == 'workflow_dispatch' && inputs.operation || 'validate' }}
+      base_ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
+      target_branch: develop
+      tool_ref: main
+    secrets:
+      GOOGLE_SA_JSON: ${{ secrets.GOOGLE_SA_JSON }}
