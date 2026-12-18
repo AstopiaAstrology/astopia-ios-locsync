@@ -1,6 +1,9 @@
 import argparse
+from http import HTTPStatus
 import json
 import sys
+
+from googleapiclient.errors import HttpError
 
 from .core import load_config, sync, validate
 
@@ -26,6 +29,13 @@ def main(argv: list[str] | None = None) -> int:
             report, code = validate(config, strict=args.strict, local_only=args.local_only, base_source=args.base_source)
         else:
             report, code = sync(config, args.op, skip_fallback=args.skip_fallback), 0
+    except HttpError as exc:
+        status = exc.status_code
+        try:
+            reason = HTTPStatus(status).phrase
+        except ValueError:
+            reason = "Unknown HTTP status"
+        report, code = {"error": f"Google Sheets HTTP {status} {reason}"}, 1
     except (ValueError, FileNotFoundError) as exc:
         report, code = {"error": str(exc)}, 1
     except Exception as exc:

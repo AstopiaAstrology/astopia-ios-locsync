@@ -3,8 +3,11 @@ from io import StringIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+
+from googleapiclient.errors import HttpError
 
 from iosloc.__main__ import main
 from iosloc.core import load_config, sync, validate
@@ -142,6 +145,22 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(self.sheet.writes, 1)
         self.assertEqual({locale: self.path(locale).read_bytes() for locale in LOCALES}, before)
 
+    def test_pull_refuses_unseeded_target_before_writing_any_files(self):
+        sync(self.config, "seed", client=self.sheet)
+        self.sheet.tables["ios_tr"] = [Row("z_greeting", "Merhaba %@")]
+        self.path("pt-BR").write_text('"keep" = "Keep me";\n', encoding="utf-8")
+        before = {locale: self.path(locale).read_bytes() for locale in LOCALES}
+
+        for rows in (None, [], [Row("z_greeting", " \t")], [Row("orphan", "Old translation")]):
+            with self.subTest(rows=rows):
+                self.sheet.tables.pop("ios_pt-BR", None)
+                if rows is not None:
+                    self.sheet.tables["ios_pt-BR"] = rows
+                with self.assertRaisesRegex(ValueError, "ios_pt-BR.*no nonblank translations"):
+                    sync(self.config, "pull", client=self.sheet)
+                self.assertEqual({locale: self.path(locale).read_bytes() for locale in LOCALES}, before)
+        self.assertEqual(self.sheet.writes, 1)
+
     def test_validate_checks_local_files_and_strict_missing_without_a_client(self):
         write(self.path("tr"), {"z_greeting": "Merhaba %@", "a_brand": " \t"})
         with patch("iosloc.core.SheetClient") as factory:
@@ -200,6 +219,18 @@ class CoreTests(unittest.TestCase):
         self.assertIn("es Sheet: missing rows ['a_brand']", report["errors"])
         self.assertTrue(any("tr Sheet z_greeting" in item and "Android" in item for item in report["errors"]))
 
+    def test_base_source_uses_last_duplicate_without_relaxing_current_file_checks(self):
+        base = self.root / "base.strings"
+        base.write_bytes(b'"z_greeting" = "First %@";\n' + self.path("en").read_bytes())
+
+        report, code = validate(self.config, local_only=True, base_source=base)
+
+        self.assertEqual(code, 0, report)
+        self.assertEqual(report["source_changes"], {"added": [], "deleted": [], "changed": []})
+        self.path("en").write_bytes(base.read_bytes())
+        with self.assertRaisesRegex(ValueError, "duplicate key 'z_greeting'"):
+            validate(self.config, local_only=True, base_source=base)
+
     def test_network_operations_choose_the_correct_scope(self):
         with patch("iosloc.core.SheetClient", return_value=self.sheet) as factory:
             sync(self.config, "seed")
@@ -227,3 +258,18 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertNotIn("private credential contents", output.getvalue())
         self.assertIn("Google Sheets", json.loads(output.getvalue())["error"])
+
+    def test_cli_reports_sheet_http_status_without_response_body_or_url(self):
+        error = HttpError(
+            SimpleNamespace(status=403, reason="Forbidden"),
+            b'{"error":{"message":"Private response data"}}',
+            uri="https://example.invalid/private-request-data",
+        )
+        with patch("iosloc.core.SheetClient", side_effect=error):
+            with redirect_stdout(StringIO()) as output:
+                code = main(["pull", "--config", str(self.config_path)])
+
+        self.assertEqual(code, 1)
+        self.assertIn("403 Forbidden", json.loads(output.getvalue())["error"])
+        self.assertNotIn("Private response data", output.getvalue())
+        self.assertNotIn("private-request-data", output.getvalue())

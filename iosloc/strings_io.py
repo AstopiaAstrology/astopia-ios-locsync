@@ -32,7 +32,7 @@ def _decode(escape_match: re.Match[str]) -> str:
     raise ValueError(f"unsupported escape {escape!r}")
 
 
-def load(path: str | Path) -> StringsFile:
+def load(path: str | Path, *, allow_duplicate_keys: bool = False) -> StringsFile:
     text = Path(path).read_bytes().decode("utf-8-sig")
     offset = _TRIVIA.match(text).end()
     header = text[:offset].rstrip()
@@ -63,7 +63,7 @@ def load(path: str | Path) -> StringsFile:
         take(_EQUALS, "'='")
         value = read_string("a quoted value")
         take(_SEMICOLON, "';'")
-        if key in messages:
+        if not allow_duplicate_keys and key in messages:
             raise error(key_start, f"duplicate key {key!r}")
         messages[key] = value
 

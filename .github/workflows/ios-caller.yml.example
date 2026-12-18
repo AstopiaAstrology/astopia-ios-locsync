@@ -3,6 +3,9 @@ name: Localization
 on:
   pull_request:
     branches: [develop, main]
+    paths:
+      - 'AstopiaApp/Localizable/**/Localizable.strings'
+      - iosloc.config.json
   push:
     branches: [develop]
     paths:

@@ -3,6 +3,8 @@
 import json
 from pathlib import Path
 
+from googleapiclient.errors import HttpError
+
 from .printf import ArgumentMismatch, convert_android_placeholders, signature, validate_translation
 from .sheet import Row, SheetClient
 from .strings_io import load, write
@@ -35,6 +37,8 @@ def _strings_path(config: dict, locale: str) -> Path:
 def _sheet_client(config: dict, read_only: bool) -> SheetClient:
     try:
         return SheetClient(config["spreadsheet_id"], read_only=read_only)
+    except HttpError:
+        raise
     except Exception as exc:
         raise ValueError(f"could not initialize Google Sheets client ({type(exc).__name__})") from None
 
@@ -106,11 +110,14 @@ def sync(config: dict, operation: str, skip_fallback: bool = False, client=None)
                     mismatched.append(key)
             values[key] = value
 
-        summary[locale] = {"total": len(source), "missing": sum(not value.strip() for value in values.values())}
+        missing = sum(not value.strip() for value in values.values())
+        summary[locale] = {"total": len(source), "missing": missing}
         if mismatched:
             summary[locale]["contract_mismatch"] = sorted(mismatched)
         if operation == "pull":
             if locale != source_locale:
+                if missing == len(source):
+                    raise ValueError(f"{tab} has no nonblank translations for current keys. Run seed before pull.")
                 outputs[locale] = {key: value if value.strip() else source[key] for key, value in values.items()}
         else:
             tables[tab] = [Row(key, values[key]) for key in sorted(values)]
@@ -129,7 +136,7 @@ def validate(
 ) -> tuple[dict, int]:
     source_locale = config["source_locale"]
     source = load(_strings_path(config, source_locale)).messages
-    base = load(base_source).messages if base_source is not None else None
+    base = load(base_source, allow_duplicate_keys=True).messages if base_source is not None else None
     added = source.keys() - base.keys() if base is not None else set()
     deleted = base.keys() - source.keys() if base is not None else set()
     changed = {key for key in source.keys() & base.keys() if source[key] != base[key]} if base is not None else set()

@@ -73,6 +73,9 @@ iosloc pull
   exactly equal English. Use plain `seed` to preserve valid identical copy.
 - **Pull** writes the four target `Localizable.strings` files with the English
   header and key order. Missing or blank target cells use local English.
+  Every target tab must have at least one nonblank translation for a current
+  source key before any files are written. Seed the translations before the
+  first pull.
   Existing nonblank values retain their spaces and line breaks. The English
   file stays in place as the source of truth.
 
@@ -80,7 +83,8 @@ For PR validation, pass the English `.strings` file from the trusted base
 commit with `--base-source`. Sheet rows added or removed in that PR and
 English Sheet values changed by the PR can wait for the post-merge push.
 Sheet translations with valid placeholder syntax that conflict with a changed
-source format are reported as warnings. Local target files are checked
+source format are reported as warnings. If the trusted base file has a legacy
+duplicate, the last value is used for the comparison. Local target files are checked
 against the current source. Remove local target keys in the same change when
 removing a source key.
 
@@ -94,3 +98,8 @@ object placeholders to `%@` and `%N$@` before checking its outputs.
 `batchUpdate`. `pull` checks every translation before writing and replaces
 each target file atomically. The first pull normalizes formatting to UTF-8
 with no BOM and one entry per line.
+
+The caller example limits PR validation to changes in `Localizable.strings`
+or `iosloc.config.json`. A Sheets API failure reports its HTTP status and
+standard reason phrase. For a 403, check the service account's access to
+the spreadsheet.
